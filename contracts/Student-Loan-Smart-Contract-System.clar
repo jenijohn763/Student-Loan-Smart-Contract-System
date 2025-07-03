@@ -8,6 +8,10 @@
 (define-constant ERR_PAYMENT_TOO_LOW (err u106))
 (define-constant ERR_LOAN_FULLY_PAID (err u107))
 (define-constant ERR_INVALID_INCOME (err u108))
+(define-constant ERR_GRACE_LIMIT_EXCEEDED (err u109))
+(define-constant ERR_GRACE_PERIOD_ACTIVE (err u110))
+(define-constant ERR_NO_ACTIVE_GRACE_PERIOD (err u111))
+(define-constant ERR_INVALID_GRACE_DURATION (err u112))
 
 (define-data-var next-loan-id uint u1)
 (define-data-var total-loans-issued uint u0)
@@ -259,4 +263,77 @@
   })
   (err none)
 )
+)
+
+(define-map grace-periods
+  { loan-id: uint }
+  {
+    periods-used: uint,
+    current-start: uint,
+    current-end: uint,
+    is-active: bool
+  }
+)
+
+(define-public (request-grace-period (loan-id uint) (duration-months uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (grace-data (default-to 
+        { periods-used: u0, current-start: u0, current-end: u0, is-active: false }
+        (map-get? grace-periods { loan-id: loan-id })))
+      (blocks-per-month u4320)
+      (grace-end (+ stacks-block-height (* duration-months blocks-per-month)))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get status loan) "active") ERR_LOAN_NOT_ACTIVE)
+    (asserts! (not (get is-active grace-data)) ERR_GRACE_PERIOD_ACTIVE)
+    (asserts! (< (get periods-used grace-data) u3) ERR_GRACE_LIMIT_EXCEEDED)
+    (asserts! (and (>= duration-months u1) (<= duration-months u6)) ERR_INVALID_GRACE_DURATION)
+    
+    (map-set grace-periods
+      { loan-id: loan-id }
+      {
+        periods-used: (+ (get periods-used grace-data) u1),
+        current-start: stacks-block-height,
+        current-end: grace-end,
+        is-active: true
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (end-grace-period (loan-id uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (grace-data (unwrap! (map-get? grace-periods { loan-id: loan-id }) ERR_NO_ACTIVE_GRACE_PERIOD))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active grace-data) ERR_NO_ACTIVE_GRACE_PERIOD)
+    
+    (map-set grace-periods
+      { loan-id: loan-id }
+      (merge grace-data { is-active: false })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (is-grace-period-active (loan-id uint))
+  (match (map-get? grace-periods { loan-id: loan-id })
+    grace-data
+    (and 
+      (get is-active grace-data)
+      (<= stacks-block-height (get current-end grace-data))
+    )
+    false
+  )
+)
+
+(define-read-only (get-grace-period-info (loan-id uint))
+  (map-get? grace-periods { loan-id: loan-id })
 )
