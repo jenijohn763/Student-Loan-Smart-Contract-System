@@ -13,6 +13,13 @@
 (define-constant ERR_NO_ACTIVE_GRACE_PERIOD (err u111))
 (define-constant ERR_INVALID_GRACE_DURATION (err u112))
 
+(define-constant ERR_INSUFFICIENT_COLLATERAL (err u113))
+(define-constant ERR_COLLATERAL_ALREADY_EXISTS (err u114))
+(define-constant ERR_NO_COLLATERAL (err u115))
+(define-constant ERR_LIQUIDATION_NOT_REQUIRED (err u116))
+(define-constant MIN_COLLATERAL_RATIO u15000)
+(define-constant LIQUIDATION_THRESHOLD u12000)
+
 (define-data-var next-loan-id uint u1)
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-amount-repaid uint u0)
@@ -336,4 +343,100 @@
 
 (define-read-only (get-grace-period-info (loan-id uint))
   (map-get? grace-periods { loan-id: loan-id })
+)
+
+
+(define-map loan-collateral
+  { loan-id: uint }
+  {
+    collateral-amount: uint,
+    collateral-ratio: uint,
+    last-valuation: uint
+  }
+)
+
+(define-public (deposit-collateral (loan-id uint) (collateral-amount uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (current-balance (get current-balance loan))
+      (collateral-ratio (/ (* collateral-amount u10000) current-balance))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get status loan) "active") ERR_LOAN_NOT_ACTIVE)
+    (asserts! (>= collateral-ratio MIN_COLLATERAL_RATIO) ERR_INSUFFICIENT_COLLATERAL)
+    (asserts! (is-none (map-get? loan-collateral { loan-id: loan-id })) ERR_COLLATERAL_ALREADY_EXISTS)
+    
+    (try! (stx-transfer? collateral-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set loan-collateral
+      { loan-id: loan-id }
+      {
+        collateral-amount: collateral-amount,
+        collateral-ratio: collateral-ratio,
+        last-valuation: stacks-block-height
+      }
+    )
+    
+    (ok collateral-amount)
+  )
+)
+
+(define-public (withdraw-collateral (loan-id uint) (withdrawal-amount uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (collateral-data (unwrap! (map-get? loan-collateral { loan-id: loan-id }) ERR_NO_COLLATERAL))
+      (remaining-collateral (- (get collateral-amount collateral-data) withdrawal-amount))
+      (current-balance (get current-balance loan))
+      (new-ratio (/ (* remaining-collateral u10000) current-balance))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    (asserts! (>= new-ratio MIN_COLLATERAL_RATIO) ERR_INSUFFICIENT_COLLATERAL)
+    
+    (try! (as-contract (stx-transfer? withdrawal-amount tx-sender (get borrower loan))))
+    
+    (map-set loan-collateral
+      { loan-id: loan-id }
+      (merge collateral-data {
+        collateral-amount: remaining-collateral,
+        collateral-ratio: new-ratio
+      })
+    )
+    
+    (ok withdrawal-amount)
+  )
+)
+
+(define-public (liquidate-collateral (loan-id uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (collateral-data (unwrap! (map-get? loan-collateral { loan-id: loan-id }) ERR_NO_COLLATERAL))
+      (current-ratio (get collateral-ratio collateral-data))
+    )
+    (asserts! (< current-ratio LIQUIDATION_THRESHOLD) ERR_LIQUIDATION_NOT_REQUIRED)
+    
+    (var-set contract-balance (+ (var-get contract-balance) (get collateral-amount collateral-data)))
+    
+    (map-delete loan-collateral { loan-id: loan-id })
+    
+    (ok (get collateral-amount collateral-data))
+  )
+)
+
+(define-read-only (get-collateral-info (loan-id uint))
+  (map-get? loan-collateral { loan-id: loan-id })
+)
+
+(define-read-only (calculate-collateral-ratio (loan-id uint))
+  (match (map-get? loans { loan-id: loan-id })
+    loan
+    (match (map-get? loan-collateral { loan-id: loan-id })
+      collateral-data
+      (/ (* (get collateral-amount collateral-data) u10000) (get current-balance loan))
+      u0
+    )
+    u0
+  )
 )
