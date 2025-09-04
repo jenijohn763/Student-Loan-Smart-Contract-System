@@ -20,6 +20,11 @@
 (define-constant MIN_COLLATERAL_RATIO u15000)
 (define-constant LIQUIDATION_THRESHOLD u12000)
 
+(define-constant ERR_TRANSFER_UNAUTHORIZED (err u117))
+(define-constant ERR_INVALID_TRANSFER_AMOUNT (err u118))
+(define-constant ERR_BORROWER_CONSENT_REQUIRED (err u119))
+(define-constant ERR_CANNOT_TRANSFER_TO_SELF (err u120))
+
 (define-data-var next-loan-id uint u1)
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-amount-repaid uint u0)
@@ -439,4 +444,93 @@
     )
     u0
   )
+)
+
+
+(define-map loan-ownership
+  { loan-id: uint, owner: principal }
+  { ownership-percentage: uint, acquired-at: uint }
+)
+
+(define-map transfer-consents
+  { loan-id: uint }
+  { borrower-approved: bool, expires-at: uint }
+)
+
+(define-public (approve-loan-transfer (loan-id uint) (duration-blocks uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (expiry (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    
+    (map-set transfer-consents
+      { loan-id: loan-id }
+      { borrower-approved: true, expires-at: expiry }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (transfer-loan-ownership (loan-id uint) (new-owner principal) (percentage uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (consent (map-get? transfer-consents { loan-id: loan-id }))
+      (current-ownership (default-to { ownership-percentage: u10000, acquired-at: u0 }
+        (map-get? loan-ownership { loan-id: loan-id, owner: tx-sender })))
+    )
+    (asserts! (not (is-eq tx-sender new-owner)) ERR_CANNOT_TRANSFER_TO_SELF)
+    (asserts! (and (> percentage u0) (<= percentage u10000)) ERR_INVALID_TRANSFER_AMOUNT)
+    (asserts! (>= (get ownership-percentage current-ownership) percentage) ERR_TRANSFER_UNAUTHORIZED)
+    
+    (match consent
+      consent-data
+      (asserts! (and 
+        (get borrower-approved consent-data)
+        (<= stacks-block-height (get expires-at consent-data)))
+        ERR_BORROWER_CONSENT_REQUIRED)
+      (asserts! false ERR_BORROWER_CONSENT_REQUIRED)
+    )
+    
+    (let
+      (
+        (remaining-percentage (- (get ownership-percentage current-ownership) percentage))
+        (new-ownership (default-to { ownership-percentage: u0, acquired-at: stacks-block-height }
+          (map-get? loan-ownership { loan-id: loan-id, owner: new-owner })))
+      )
+      
+      (if (> remaining-percentage u0)
+        (map-set loan-ownership
+          { loan-id: loan-id, owner: tx-sender }
+          (merge current-ownership { ownership-percentage: remaining-percentage }))
+        (map-delete loan-ownership { loan-id: loan-id, owner: tx-sender })
+      )
+      
+      (map-set loan-ownership
+        { loan-id: loan-id, owner: new-owner }
+        {
+          ownership-percentage: (+ (get ownership-percentage new-ownership) percentage),
+          acquired-at: (get acquired-at new-ownership)
+        }
+      )
+      
+      (ok percentage)
+    )
+  )
+)
+
+(define-read-only (get-loan-owners (loan-id uint))
+  (ok (list 
+    { owner: CONTRACT_OWNER, percentage: 
+      (get ownership-percentage (default-to { ownership-percentage: u10000, acquired-at: u0 }
+        (map-get? loan-ownership { loan-id: loan-id, owner: CONTRACT_OWNER })))
+    }
+  ))
+)
+
+(define-read-only (get-ownership-details (loan-id uint) (owner principal))
+  (map-get? loan-ownership { loan-id: loan-id, owner: owner })
 )
