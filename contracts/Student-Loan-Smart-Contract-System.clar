@@ -534,3 +534,69 @@
 (define-read-only (get-ownership-details (loan-id uint) (owner principal))
   (map-get? loan-ownership { loan-id: loan-id, owner: owner })
 )
+
+(define-data-var next-payment-history-id uint u1)
+
+(define-map payment-history
+  { history-id: uint }
+  {
+    loan-id: uint,
+    payment-amount: uint,
+    principal-portion: uint,
+    interest-portion: uint,
+    remaining-balance: uint,
+    payment-timestamp: uint,
+    borrower: principal
+  }
+)
+
+(define-map loan-payment-history
+  { loan-id: uint }
+  { history-ids: (list 100 uint) }
+)
+
+(define-private (record-payment-history (loan-id uint) (payment-amt uint) (principal-amt uint) (interest-amt uint) (remaining-bal uint) (borrower-principal principal))
+  (let
+    (
+      (history-id (var-get next-payment-history-id))
+      (current-history (default-to { history-ids: (list) }
+        (map-get? loan-payment-history { loan-id: loan-id })))
+      (updated-history (unwrap! (as-max-len?
+        (append (get history-ids current-history) history-id) u100) (err u199)))
+    )
+    (map-set payment-history
+      { history-id: history-id }
+      {
+        loan-id: loan-id,
+        payment-amount: payment-amt,
+        principal-portion: principal-amt,
+        interest-portion: interest-amt,
+        remaining-balance: remaining-bal,
+        payment-timestamp: stacks-block-height,
+        borrower: borrower-principal
+      }
+    )
+    (map-set loan-payment-history
+      { loan-id: loan-id }
+      { history-ids: updated-history }
+    )
+    (var-set next-payment-history-id (+ history-id u1))
+    (ok true)
+  )
+)
+
+(define-read-only (get-payment-history (loan-id uint))
+  (map-get? loan-payment-history { loan-id: loan-id })
+)
+
+(define-read-only (get-payment-details (history-id uint))
+  (map-get? payment-history { history-id: history-id })
+)
+
+(define-read-only (get-payment-count (loan-id uint))
+  (match (map-get? loan-payment-history { loan-id: loan-id })
+    history-data
+    (len (get history-ids history-data))
+    u0
+  )
+)
