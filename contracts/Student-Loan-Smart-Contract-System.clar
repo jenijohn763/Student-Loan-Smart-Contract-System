@@ -25,6 +25,14 @@
 (define-constant ERR_BORROWER_CONSENT_REQUIRED (err u119))
 (define-constant ERR_CANNOT_TRANSFER_TO_SELF (err u120))
 
+(define-constant ERR_REFINANCE_RATE_TOO_HIGH (err u121))
+(define-constant ERR_LOAN_RECENTLY_CREATED (err u122))
+(define-constant ERR_MIN_BALANCE_REQUIRED (err u123))
+
+(define-data-var refinancing-enabled bool true)
+(define-constant MIN_REFINANCE_BALANCE u100000000)
+(define-constant MIN_LOAN_AGE u1440)
+
 (define-data-var next-loan-id uint u1)
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-amount-repaid uint u0)
@@ -598,5 +606,91 @@
     history-data
     (len (get history-ids history-data))
     u0
+  )
+)
+
+(define-map refinance-history
+  { original-loan-id: uint }
+  {
+    new-loan-id: uint,
+    original-rate: uint,
+    new-rate: uint,
+    refinanced-at: uint,
+    balance-refinanced: uint
+  }
+)
+
+(define-public (refinance-loan (loan-id uint) (new-interest-rate uint))
+  (let
+    (
+      (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (loan-age (- stacks-block-height (get created-at loan)))
+      (current-balance (get current-balance loan))
+      (current-rate (get interest-rate loan))
+      (new-loan-id (var-get next-loan-id))
+    )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get status loan) "active") ERR_LOAN_NOT_ACTIVE)
+    (asserts! (var-get refinancing-enabled) ERR_LOAN_NOT_ACTIVE)
+    (asserts! (>= loan-age MIN_LOAN_AGE) ERR_LOAN_RECENTLY_CREATED)
+    (asserts! (>= current-balance MIN_REFINANCE_BALANCE) ERR_MIN_BALANCE_REQUIRED)
+    (asserts! (< new-interest-rate current-rate) ERR_REFINANCE_RATE_TOO_HIGH)
+    
+    (map-set loans
+      { loan-id: loan-id }
+      (merge loan { status: "refinanced" })
+    )
+    
+    (map-set loans
+      { loan-id: new-loan-id }
+      {
+        borrower: (get borrower loan),
+        original-amount: current-balance,
+        current-balance: current-balance,
+        interest-rate: new-interest-rate,
+        monthly-income: (get monthly-income loan),
+        repayment-percentage: (get repayment-percentage loan),
+        status: "active",
+        created-at: stacks-block-height,
+        last-payment: stacks-block-height
+      }
+    )
+    
+    (map-set refinance-history
+      { original-loan-id: loan-id }
+      {
+        new-loan-id: new-loan-id,
+        original-rate: current-rate,
+        new-rate: new-interest-rate,
+        refinanced-at: stacks-block-height,
+        balance-refinanced: current-balance
+      }
+    )
+    
+    (var-set next-loan-id (+ new-loan-id u1))
+    (ok new-loan-id)
+  )
+)
+
+(define-read-only (get-refinance-history (original-loan-id uint))
+  (map-get? refinance-history { original-loan-id: original-loan-id })
+)
+
+(define-read-only (calculate-refinance-savings (loan-id uint) (new-rate uint))
+  (match (map-get? loans { loan-id: loan-id })
+    loan
+    (let
+      (
+        (current-balance (get current-balance loan))
+        (old-monthly-interest (/ (* current-balance (get interest-rate loan)) u1200))
+        (new-monthly-interest (/ (* current-balance new-rate) u1200))
+      )
+      (ok {
+        old-interest: (/ (* old-monthly-interest u10000) u10000),
+        new-interest: (/ (* new-monthly-interest u10000) u10000),
+        monthly-savings: (- old-monthly-interest new-monthly-interest)
+      })
+    )
+    ERR_LOAN_NOT_FOUND
   )
 )
